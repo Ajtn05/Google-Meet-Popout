@@ -294,9 +294,11 @@ host.
 ```
 manifest.json      MV3 manifest
 src/content.js     shadow element and focus handling (the core mechanism)
+src/mute-state.js  PiP mute and Meet microphone state sync
 src/participant-tiles.js  visible participant and profile discovery
 src/background.js  placeholder tab for application switches
 src/parked.html    the placeholder tab
+src/parked.js      manual return action for the placeholder tab
 src/popup.html     toolbar popup
 src/popup.js       status and switches
 icons/icon.svg

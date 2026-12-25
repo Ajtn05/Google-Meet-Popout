@@ -9,6 +9,7 @@ const controlsHint = document.getElementById("controlsHint");
 const showButton = document.getElementById("showButton");
 const videoSources = document.querySelectorAll("input[name='videoSource']");
 const sourceHint = document.getElementById("sourceHint");
+const dependentNodes = document.querySelectorAll("[data-requires-enabled]");
 
 const SOURCE_HINTS = {
   stage: "Meeting stage avoids your self-view when possible.",
@@ -16,6 +17,27 @@ const SOURCE_HINTS = {
   self: "Shows your mirrored self-view, even when it is not the active tile.",
   largest: "Follows whichever visible tile Meet has made largest.",
 };
+
+let refreshTimer = null;
+
+function scheduleRefresh() {
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null;
+    refresh().catch(() => {});
+  }, 80);
+}
+
+function syncControlStates(isEnabled) {
+  appSwitch.disabled = !isEnabled;
+  showButton.disabled = !isEnabled;
+  videoSources.forEach((input) => {
+    input.disabled = !isEnabled;
+  });
+  dependentNodes.forEach((node) => {
+    node.classList.toggle("disabled", !isEnabled);
+  });
+}
 
 function show(level, text, hint) {
   dot.className = "dot" + (level ? " " + level : "");
@@ -42,33 +64,35 @@ browser.storage.local
   .then((s) => {
     enabled.checked = s.enabled;
     appSwitch.checked = s.appSwitch;
-    appSwitch.disabled = !s.enabled;
     showButton.checked = s.showButton;
+    syncControlStates(s.enabled);
     const selected = Array.from(videoSources).find((input) => input.value === s.videoSource);
     (selected || videoSources[0]).checked = true;
     sourceHint.textContent = SOURCE_HINTS[s.videoSource] || SOURCE_HINTS.stage;
-  });
+  })
+  .catch(() => {});
 
 videoSources.forEach((input) => input.addEventListener("change", () => {
   if (!input.checked) return;
-  browser.storage.local.set({ videoSource: input.value });
+  browser.storage.local.set({ videoSource: input.value }).then(scheduleRefresh).catch(() => {});
   sourceHint.textContent = SOURCE_HINTS[input.value] || "";
 }));
 
 showButton.addEventListener("change", () => {
-  browser.storage.local.set({ showButton: showButton.checked });
+  browser.storage.local.set({ showButton: showButton.checked }).catch(() => {});
 });
 
 enabled.addEventListener("change", () => {
-  browser.storage.local.set({ enabled: enabled.checked });
-  appSwitch.disabled = !enabled.checked;
+  syncControlStates(enabled.checked);
+  browser.storage.local.set({ enabled: enabled.checked }).then(scheduleRefresh).catch(() => {});
 });
 
 appSwitch.addEventListener("change", () => {
-  browser.storage.local.set({ appSwitch: appSwitch.checked });
+  browser.storage.local.set({ appSwitch: appSwitch.checked }).catch(() => {});
 });
 
 async function refresh() {
+  showControls(null);
   const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
 
   if (!tab || !/^https:\/\/meet\.google\.com\//.test(tab.url || "")) {
@@ -131,4 +155,4 @@ async function refresh() {
   );
 }
 
-refresh();
+refresh().catch(() => {});

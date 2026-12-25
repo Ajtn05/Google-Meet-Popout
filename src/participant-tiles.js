@@ -7,9 +7,29 @@
   function visible(element, minSize = 32) {
     const rect = element.getBoundingClientRect?.();
     if (!rect || rect.width < minSize || rect.height < minSize) return false;
-    const view = element.ownerDocument.defaultView;
+    const view = element.ownerDocument?.defaultView;
+    if (!view) return false;
+    if (typeof view.getComputedStyle === "function") {
+      try {
+        const style = view.getComputedStyle(element);
+        if (
+          style &&
+          (style.display === "none" ||
+            style.visibility === "hidden" ||
+            parseFloat(style.opacity) === 0)
+        ) {
+          return false;
+        }
+      } catch {}
+    }
     return rect.bottom > 0 && rect.right > 0 &&
       rect.top < view.innerHeight && rect.left < view.innerWidth;
+  }
+
+  function playingVideo(video) {
+    if (video.paused || video.ended) return false;
+    if (typeof video.readyState === "number" && video.readyState < 2) return false;
+    return true;
   }
 
   function photoIn(root) {
@@ -36,6 +56,8 @@
     // is usually a span near the bottom of that participant tile.
     const tileBottom = root.getBoundingClientRect().bottom;
     return [...root.querySelectorAll("span")].find((span) => {
+      if (span.getAttribute?.("aria-hidden") === "true") return false;
+      if (span.closest?.("[aria-hidden='true']")) return false;
       const value = span.textContent?.trim();
       if (!value || value.length < 2 || value.length > 60 || !visible(span, 1)) return false;
       if (span.closest?.("button, [role='button']")) return false;
@@ -44,19 +66,40 @@
   }
 
   function nameIn(root, photo, nameNode) {
-    const raw = nameNode?.textContent || photo?.alt || root.getAttribute("aria-label") || "";
-    return raw.trim().replace(/\s+/g, " ").slice(0, 80) || "Participant";
+    const candidates = [
+      nameNode?.textContent,
+      photo?.alt,
+      root.getAttribute("aria-label"),
+      nameNode?.getAttribute?.("data-participant-name"),
+      nameNode?.getAttribute?.("data-self-name"),
+    ];
+    const raw = candidates.map((value) => (value || "").trim()).find(Boolean) || "";
+    return raw.replace(/\s+/g, " ").slice(0, 80) || "Participant";
   }
 
   function collect(doc, { liveTrack, isSelf, isScreen, shadowAttribute }) {
     const byId = new Map();
     const coveredVideos = new Set();
-    for (const root of doc.querySelectorAll(ROOT_SELECTOR)) {
+    const roots = [...doc.querySelectorAll(ROOT_SELECTOR)];
+    const participantRoots = roots.filter((root) => root.hasAttribute?.("data-participant-id"));
+
+    for (const root of roots) {
       if (!visible(root, 80)) continue;
+      // Meet often wraps a [data-participant-id] tile inside a
+      // [data-allocation-index] slot. Prefer the participant node so a
+      // camera-off person is never listed twice under two different IDs.
+      if (
+        !root.hasAttribute?.("data-participant-id") &&
+        participantRoots.some(
+          (other) => other !== root && (root.contains?.(other) || other.contains?.(root))
+        )
+      ) {
+        continue;
+      }
       const videos = [...root.querySelectorAll("video")].filter(
         (video) => !video.hasAttribute(shadowAttribute) && visible(video, 32)
       );
-      const video = videos.find((candidate) => liveTrack(candidate)) || null;
+      const video = videos.find((candidate) => playingVideo(candidate) && liveTrack(candidate)) || null;
       const track = video ? liveTrack(video) : null;
       const photo = photoIn(root);
       const nameNode = nameNodeIn(root);
@@ -70,7 +113,10 @@
         photo: photo?.currentSrc || photo?.src || null,
         track,
         video,
-        self: !!nameNode?.hasAttribute("data-self-name") || (video ? isSelf(video) : false),
+        self:
+          !!root.hasAttribute?.("data-self-name") ||
+          !!nameNode?.hasAttribute?.("data-self-name") ||
+          (video ? isSelf(video) : false),
         screen: track ? isScreen(track) : false,
         area: rect.width * rect.height,
       };
@@ -85,7 +131,14 @@
     // Meet occasionally omits the participant marker from a video tile.
     let fallbackIndex = 0;
     for (const video of doc.querySelectorAll("video")) {
-      if (video.hasAttribute(shadowAttribute) || coveredVideos.has(video) || !visible(video, 80)) continue;
+      if (
+        video.hasAttribute(shadowAttribute) ||
+        coveredVideos.has(video) ||
+        !visible(video, 80) ||
+        !playingVideo(video)
+      ) {
+        continue;
+      }
       const track = liveTrack(video);
       if (!track) continue;
       const id = `video-${track.id || fallbackIndex++}`;

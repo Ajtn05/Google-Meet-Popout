@@ -35,6 +35,18 @@
       svg { width: 56px; height: 56px; margin-bottom: 18px; }
       h1 { font-size: 17px; font-weight: 600; margin: 0 0 10px; }
       p { color: var(--muted); margin: 0 0 8px; font-size: 13.5px; }
+      button {
+        margin-top: 14px;
+        padding: 9px 16px;
+        border: none;
+        border-radius: 999px;
+        background: var(--accent);
+        color: #fff;
+        font: 500 13px/1 system-ui, -apple-system, sans-serif;
+        cursor: pointer;
+      }
+      button:hover { opacity: 0.9; }
+      button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     </style>
   </head>
   <body>
@@ -53,6 +65,8 @@
         Switch back to the browser and this tab closes itself, returning you to
         the meeting.
       </p>
+      <button type="button" id="returnButton">Return to meeting</button>
     </div>
+    <script src="parked.js"></script>
   </body>
 </html>

@@ -31,21 +31,38 @@ const session = browser.storage.session ?? browser.storage.local;
 
 let blurTimer = null;
 let parking = null;
+let unparking = null;
+let parkGeneration = 0;
 
 const getParked = async () => (await session.get({ parked: null })).parked;
 const setParked = (parked) => session.set({ parked });
 
-async function browserIsUnfocused() {
+function cancelPendingPark() {
+  parkGeneration += 1;
+  if (blurTimer !== null) {
+    clearTimeout(blurTimer);
+    blurTimer = null;
+  }
+}
+
+async function hasLiveParkedTab() {
+  const existing = await getParked();
+  if (!existing) return false;
+  if (typeof browser.tabs.get !== "function") return true;
   try {
-    const win = await browser.windows.getLastFocused();
-    return !win.focused;
+    await browser.tabs.get(existing.parkTabId);
+    return true;
   } catch {
+    await setParked(null);
     return false;
   }
 }
 
-async function park() {
-  if (await getParked()) return;
+async function park(generation) {
+  if (unparking) await unparking;
+  if (generation !== parkGeneration) return;
+  if (await hasLiveParkedTab()) return;
+  if (generation !== parkGeneration) return;
 
   const settings = await browser.storage.local.get({
     enabled: true,
@@ -54,16 +71,17 @@ async function park() {
     appSwitch: false,
   });
   if (!settings.enabled || !settings.appSwitch) return;
+  if (generation !== parkGeneration) return;
 
   // Confirm this is a real app switch and not a window-to-window hop.
-  if (!(await browserIsUnfocused())) return;
-
   let win;
   try {
     win = await browser.windows.getLastFocused();
   } catch {
     return;
   }
+  if (!win || win.focused) return;
+  if (generation !== parkGeneration) return;
 
   const [tab] = await browser.tabs.query({ active: true, windowId: win.id });
   // tab.url is only readable because of our meet.google.com host permission,
@@ -83,6 +101,7 @@ async function park() {
   // The popout window is already always-on-top and has its own controls, so
   // parking a placeholder tab in front of the meeting would achieve nothing.
   if (status.docPipOpen) return;
+  if (generation !== parkGeneration) return;
 
   let parkTab;
   try {
@@ -103,7 +122,7 @@ async function park() {
   });
 }
 
-async function unpark() {
+async function doUnpark() {
   // A focus event can arrive before tabs.create() resolves. Wait for the
   // placeholder ID so the newly created tab cannot be left behind.
   if (parking) await parking;
@@ -130,38 +149,43 @@ async function unpark() {
   } catch {}
 }
 
-browser.windows.onFocusChanged.addListener((windowId) => {
-  if (blurTimer !== null) {
-    clearTimeout(blurTimer);
-    blurTimer = null;
-  }
+function unpark() {
+  cancelPendingPark();
+  if (unparking) return unparking;
+  unparking = doUnpark()
+    .catch(() => {})
+    .finally(() => {
+      unparking = null;
+    });
+  return unparking;
+}
 
+browser.windows.onFocusChanged.addListener((windowId) => {
   if (windowId === browser.windows.WINDOW_ID_NONE) {
+    cancelPendingPark();
+    const generation = parkGeneration;
     blurTimer = setTimeout(() => {
       blurTimer = null;
-      if (parking) return;
-      parking = park().catch(() => {}).finally(() => {
+      if (parking || generation !== parkGeneration) return;
+      parking = park(generation).catch(() => {}).finally(() => {
         parking = null;
       });
     }, BLUR_GRACE_MS);
   } else {
-    unpark().catch(() => {});
+    unpark();
   }
 });
 
 browser.storage.onChanged.addListener((changes, area) => {
   if (area !== "local") return;
   if (changes.enabled?.newValue === false || changes.appSwitch?.newValue === false) {
-    if (blurTimer !== null) {
-      clearTimeout(blurTimer);
-      blurTimer = null;
-    }
-    unpark().catch(() => {});
+    unpark();
   }
 });
 
 // Keep our bookkeeping honest if either tab disappears on its own.
 browser.tabs.onRemoved.addListener(async (tabId) => {
+  if (parking) await parking;
   const parked = await getParked();
   if (!parked) return;
 
@@ -178,6 +202,7 @@ browser.tabs.onRemoved.addListener(async (tabId) => {
 // If the meeting tab navigates away from Meet, stop holding a placeholder.
 browser.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
   if (!changeInfo.url) return;
+  if (parking) await parking;
   const parked = await getParked();
   if (!parked || tabId !== parked.meetTabId) return;
   if (!MEET_RE.test(changeInfo.url)) {
@@ -186,6 +211,24 @@ browser.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
       await browser.tabs.remove(parked.parkTabId);
     } catch {}
   }
+});
+
+// If the user switches directly back to the meeting tab (e.g. when a window
+// manager does not emit a focus-changed event), clean up the placeholder tab.
+browser.tabs.onActivated?.addListener(async ({ tabId }) => {
+  if (parking) await parking;
+  const parked = await getParked();
+  if (!parked || tabId !== parked.meetTabId) return;
+  await setParked(null);
+  try {
+    await browser.tabs.remove(parked.parkTabId);
+  } catch {}
+});
+
+// Allow the placeholder page's manual "Return to meeting" button to unpark.
+browser.runtime.onMessage?.addListener((message) => {
+  if (message?.type !== "meet-popout:unpark") return;
+  return unpark().then(() => ({ ok: true }));
 });
 
 /**
@@ -215,10 +258,10 @@ browser.commands.onCommand.addListener(async (command) => {
   }
   if (!tabs.length) return;
 
-  // Prefer the meeting we parked, then whichever is active, then the rest.
+  // Prefer the meeting we parked, then whichever is active, then audible, then the rest.
   const parked = await getParked();
   const rank = (tab) =>
-    tab.id === parked?.meetTabId ? 0 : tab.active ? 1 : 2;
+    tab.id === parked?.meetTabId ? 0 : tab.active ? 1 : tab.audible ? 2 : 3;
   tabs.sort((a, b) => rank(a) - rank(b));
 
   for (const tab of tabs) {

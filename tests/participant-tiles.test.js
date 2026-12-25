@@ -113,3 +113,75 @@ test("gallery recognizes an initials-only participant tile", () => {
   assert.equal(found[0].name, "Morgan");
   assert.equal(found[0].photo, null);
 });
+
+test("gallery deduplicates nested allocation-index and participant-id wrappers for camera-off tiles", () => {
+  const doc = { defaultView: { innerWidth: 1000, innerHeight: 700 } };
+  const photo = node(doc, { width: 64, height: 64 });
+  photo.src = "https://lh3.googleusercontent.com/avatar";
+  photo.alt = "Jordan";
+  const inner = node(doc, { id: "spaces/1/devices/2", photo, name: "Jordan" });
+  inner.contains = (other) => other === inner;
+  const outer = {
+    ownerDocument: doc,
+    getBoundingClientRect: () => ({ width: 220, height: 150, top: 0, left: 0, right: 220, bottom: 150 }),
+    getAttribute: (key) => (key === "data-allocation-index" ? "0" : null),
+    hasAttribute: (key) => key === "data-allocation-index",
+    contains: (other) => other === outer || other === inner,
+    querySelectorAll: (selector) => (selector === "img" ? [photo] : []),
+    querySelector: () => ({ textContent: "Jordan", hasAttribute: () => false }),
+  };
+  doc.querySelectorAll = (selector) => (selector === "video" ? [] : [outer, inner]);
+
+  const found = tiles.collect(doc, {
+    liveTrack: () => null,
+    isSelf: () => false,
+    isScreen: () => false,
+    shadowAttribute: "data-meet-popout-shadow",
+  });
+  assert.equal(found.length, 1);
+  assert.equal(found[0].id, "spaces/1/devices/2");
+  assert.equal(found[0].name, "Jordan");
+});
+
+test("gallery skips hidden or paused videos and ignores aria-hidden icon spans", () => {
+  const doc = {
+    defaultView: {
+      innerWidth: 1000,
+      innerHeight: 700,
+      getComputedStyle: (el) => el.computedStyle || { display: "block", visibility: "visible", opacity: "1" },
+    },
+  };
+  const hiddenVideo = node(doc, { width: 200, height: 140 });
+  hiddenVideo.track = { id: "cam-hidden", readyState: "live" };
+  hiddenVideo.computedStyle = { display: "block", visibility: "hidden", opacity: "1" };
+
+  const photo = node(doc, { width: 64, height: 64 });
+  photo.src = "https://lh3.googleusercontent.com/sam";
+  photo.alt = "Sam";
+
+  const iconSpan = node(doc, { width: 20, height: 20 });
+  iconSpan.textContent = "mic_off";
+  iconSpan.getAttribute = (key) => (key === "aria-hidden" ? "true" : null);
+  iconSpan.closest = () => null;
+  iconSpan.getBoundingClientRect = () => ({ width: 20, height: 20, top: 110, left: 0, right: 20, bottom: 130 });
+
+  const tile = node(doc, { id: "p-sam", video: hiddenVideo, photo });
+  tile.querySelector = () => ({ textContent: "   ", hasAttribute: () => false, getAttribute: () => null });
+  tile.querySelectorAll = (selector) =>
+    selector === "video" ? [hiddenVideo]
+      : selector === "img" ? [photo]
+        : selector === "span" ? [iconSpan] : [];
+
+  doc.querySelectorAll = (selector) => (selector === "video" ? [hiddenVideo] : [tile]);
+
+  const found = tiles.collect(doc, {
+    liveTrack: (el) => el.track || null,
+    isSelf: () => false,
+    isScreen: () => false,
+    shadowAttribute: "data-meet-popout-shadow",
+  });
+  assert.equal(found.length, 1);
+  assert.equal(found[0].track, null);
+  assert.equal(found[0].photo, photo.src);
+  assert.equal(found[0].name, "Sam");
+});

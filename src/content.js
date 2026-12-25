@@ -55,6 +55,7 @@
     misses: 0,
     controlsObserver: null,
     controlsRefreshId: null,
+    controlsRefreshUrgent: false,
     // A programmatic mirror of Meet's state also emits volumechange. Remember
     // it briefly so that we never interpret our own update as a PiP click.
     expectedShadowMuted: null,
@@ -67,8 +68,11 @@
     pipOpening: false,
     pipFallback: false,
     pipError: null,
+    pipErrorTimer: null,
     pipExpectedClose: false,
+    pipHideBarTimer: null,
     pipVideo: null,
+    pipStageSelf: false,
     pipGallery: null,
     pipTiles: new Map(),
     pipGalleryMisses: 0,
@@ -78,6 +82,7 @@
     pipButtons: null,
     launchButton: null,
     launchMessageTimer: null,
+    launchMessageActive: false,
     armed: false,
     showButton: true,
     videoSource: "stage", // "stage" | "screen" | "self" | "largest"
@@ -132,13 +137,33 @@
     return /\b(screen|window|display|monitor|tab)\b/i.test(track.label || "");
   }
 
+  function isVideoHidden(video) {
+    if (video.hidden || video.getAttribute?.("aria-hidden") === "true") return true;
+    if (typeof getComputedStyle === "function") {
+      try {
+        const style = getComputedStyle(video);
+        if (
+          style &&
+          (style.display === "none" ||
+            style.visibility === "hidden" ||
+            parseFloat(style.opacity) === 0)
+        ) {
+          return true;
+        }
+      } catch {}
+    }
+    return false;
+  }
+
   /** The visible, playing, MediaStream-backed tiles that could go into PiP. */
   function availableVideos() {
     const candidates = [];
     for (const video of document.querySelectorAll("video")) {
       if (video.hasAttribute(SHADOW_ATTR)) continue;
       if (video.paused || video.ended || video.readyState < 3) continue;
-      if (!liveVideoTrack(video)) continue;
+      if (isVideoHidden(video)) continue;
+      const track = liveVideoTrack(video);
+      if (!track) continue;
 
       const r = video.getBoundingClientRect();
       if (r.width < 80 || r.height < 80) continue;
@@ -146,7 +171,6 @@
       if (r.bottom <= 0 || r.right <= 0) continue;
       if (r.top >= innerHeight || r.left >= innerWidth) continue;
 
-      const track = liveVideoTrack(video);
       candidates.push({
         video,
         area: r.width * r.height,
@@ -207,6 +231,12 @@
     camera: [/camera/i, /\bvideo\b/i],
     leave: [/leave call/i, /end call/i, /hang ?up/i],
   };
+  // Settings chevrons and visual-effects buttons sit next to Meet's toggles
+  // and contain words like "microphone", "camera", or "video".
+  const CONTROL_EXCLUDES = {
+    mic: /\b(settings?|options?|menu|devices?|select|choose|test|more|everyone)\b/i,
+    camera: /\b(settings?|options?|menu|devices?|select|choose|background|effects?|visual|more|blur)\b/i,
+  };
   // These markers do not depend on English labels. Meet currently uses
   // data-mute-button for the microphone; retain the camera variants for Meet
   // deployments that expose them.
@@ -231,9 +261,47 @@
     );
   }
 
-  function controlContainer(el) {
+  function isControlHidden(el) {
+    if (!el) return true;
+    if (el.hidden || el.getAttribute?.("aria-hidden") === "true") return true;
+    if (el.closest?.("[hidden], [aria-hidden='true']")) return true;
+    if (typeof getComputedStyle === "function") {
+      try {
+        if (getComputedStyle(el)?.display === "none") return true;
+      } catch {}
+    }
+    return false;
+  }
+
+  function labelMatches(label, matchers, exclude) {
+    if (!label) return false;
+    if (exclude && exclude.test(label)) return false;
+    return matchers.some((matcher) => matcher.test(label));
+  }
+
+  function controlContainer(el, matchers, exclude) {
     if (el.matches?.(INTERACTIVE_SELECTOR)) return el;
-    return el.closest?.(INTERACTIVE_SELECTOR) || el;
+    const ancestor = el.closest?.(INTERACTIVE_SELECTOR);
+    if (ancestor) return ancestor;
+    // Meet sometimes places data-is-muted on a wrapper <div> around the real
+    // <button>. Resolve the inner button so click() activates the control.
+    const nested = [...(el.querySelectorAll?.(INTERACTIVE_SELECTOR) || [])];
+    if (nested.length === 1) return nested[0];
+    if (nested.length > 1 && matchers) {
+      const match = nested.find((candidate) =>
+        labelMatches(labelOf(candidate), matchers, exclude)
+      );
+      if (match) return match;
+    }
+    return el;
+  }
+
+  function controlLabels(stateNode, button) {
+    const labels = [labelOf(stateNode), labelOf(button)];
+    for (const child of button.querySelectorAll?.("[aria-label], [data-tooltip], [title]") || []) {
+      labels.push(labelOf(child));
+    }
+    return labels;
   }
 
   /**
@@ -241,46 +309,42 @@
    * changes. Keep the labelled, clickable ancestor together with the element
    * that owns the state attribute instead of assuming they are the same node.
    */
-  function infoForControlNode(stateNode, matchers, markerMatched = false) {
-    const button = controlContainer(stateNode);
-    if (!button) return null;
+  function infoForControlNode(stateNode, matchers, markerMatched = false, exclude = null) {
+    const button = controlContainer(stateNode, matchers, exclude);
+    if (!button || isControlHidden(button)) return null;
 
     // Meet sometimes labels a child (or the state-bearing node) rather than
     // the button itself. Check both, plus labelled descendants.
-    const labels = [labelOf(stateNode), labelOf(button)];
-    for (const child of button.querySelectorAll?.("[aria-label], [data-tooltip], [title]") || []) {
-      labels.push(labelOf(child));
-    }
-    const labelMatched = labels.some(
-      (label) => label && matchers.some((matcher) => matcher.test(label))
-    );
+    const labels = controlLabels(stateNode, button);
+    const labelMatched = labels.some((label) => labelMatches(label, matchers, exclude));
     if (!markerMatched && !labelMatched) return null;
 
-    const mutedNode = stateNode.hasAttribute("data-is-muted")
+    const mutedNode = stateNode.hasAttribute?.("data-is-muted")
       ? stateNode
-      : button.querySelector("[data-is-muted]");
+      : button.querySelector?.("[data-is-muted]") || button.closest?.("[data-is-muted]");
     return { button, stateNode: mutedNode || stateNode };
   }
 
   function controlInfo(kind) {
     const matchers = CONTROL_MATCHERS[kind];
     if (!matchers) return null;
+    const exclude = CONTROL_EXCLUDES[kind] || null;
 
     // Prefer the stable state-bearing controls. A generic labelled button may
     // appear earlier in Meet's DOM and otherwise make us read its label while
     // missing the real data-is-muted value on the actual toggle.
     for (const selector of CONTROL_MARKERS[kind] || []) {
       for (const node of document.querySelectorAll(selector)) {
-        const info = infoForControlNode(node, matchers, true);
+        const info = infoForControlNode(node, matchers, true, exclude);
         if (info) return info;
       }
     }
     for (const node of document.querySelectorAll("[data-is-muted]")) {
-      const info = infoForControlNode(node, matchers);
+      const info = infoForControlNode(node, matchers, false, exclude);
       if (info) return info;
     }
     for (const node of document.querySelectorAll(CONTROL_SELECTOR)) {
-      const info = infoForControlNode(node, matchers);
+      const info = infoForControlNode(node, matchers, false, exclude);
       if (info) return info;
     }
     return null;
@@ -316,10 +380,9 @@
       if (attr === "true") return true;
       if (attr === "false") return false;
     }
-    for (const node of nodes) {
-      const label = labelOf(node);
+    for (const label of controlLabels(info.stateNode, info.button)) {
       if (/turn on|unmute/i.test(label)) return true;
-      if (/turn off|^mute/i.test(label)) return false;
+      if (/turn off|\bmute\b/i.test(label)) return false;
     }
     return null;
   }
@@ -396,6 +459,7 @@
    */
   function refreshControls() {
     state.controlsRefreshId = null;
+    state.controlsRefreshUrgent = false;
     mirrorMicToShadow();
     refreshPipButtons();
     // If Meet replaced part of its page shell, put the launcher back straight
@@ -407,9 +471,14 @@
     if (state.controlsObserver) return;
     const root = document.documentElement;
     if (!root) return;
-    state.controlsObserver = new MutationObserver(() => {
-      if (state.controlsRefreshId !== null) return;
-      state.controlsRefreshId = setTimeout(refreshControls, 0);
+    state.controlsObserver = new MutationObserver((records) => {
+      const urgent = Array.isArray(records) && records.some((record) => record.type === "attributes");
+      if (state.controlsRefreshId !== null) {
+        if (!urgent || state.controlsRefreshUrgent) return;
+        clearTimeout(state.controlsRefreshId);
+      }
+      state.controlsRefreshUrgent = urgent;
+      state.controlsRefreshId = setTimeout(refreshControls, urgent ? 0 : 150);
     });
     state.controlsObserver.observe(root, {
       subtree: true,
@@ -448,6 +517,8 @@
   const SVG_NS = "http://www.w3.org/2000/svg";
 
   const ICON_PATHS = {
+    popout:
+      "M19 11h-8v6h8v-6zm4 8V4.98C23 3.88 22.1 3 21 3H3c-1.1 0-2 .88-2 1.98V19c0 1.1.9 2 2 2h18c1.1 0 2-.9 2-2zm-2 .02H3V4.97h18v14.05z",
     gallery:
       "M3 3h8v8H3V3zm10 0h8v8h-8V3zM3 13h8v8H3v-8zm10 0h8v8h-8v-8z",
     micOn:
@@ -482,18 +553,43 @@
 
   const docPipOpen = () => !!(state.pipWindow && !state.pipWindow.closed);
 
+  function setPipError(message, autoClear = false) {
+    clearTimeout(state.pipErrorTimer);
+    state.pipErrorTimer = null;
+    state.pipError = message || null;
+    if (message && autoClear) {
+      state.pipErrorTimer = setTimeout(() => {
+        state.pipErrorTimer = null;
+        if (!docPipOpen() && state.pipError === message) state.pipError = null;
+      }, 15000);
+    }
+  }
+
   function showLaunchMessage(message) {
     const button = state.launchButton;
     if (!button?.isConnected) return;
     clearTimeout(state.launchMessageTimer);
+    state.launchMessageActive = true;
     button.textContent = message;
     button.setAttribute("aria-label", message);
     button.title = message;
     state.launchMessageTimer = setTimeout(() => {
+      state.launchMessageTimer = null;
+      state.launchMessageActive = false;
       if (!button.isConnected) return;
-      button.textContent = "Pop out";
+      renderLaunchButtonLabel(button);
       setLaunchButtonAvailability(button);
     }, 3500);
+  }
+
+  function setButtonColors(button, bg, hoverBg) {
+    button.dataset.bg = bg;
+    button.dataset.hoverBg = hoverBg;
+    css(button, {
+      background: button.dataset.hovered === "1" && !button.disabled ? hoverBg : bg,
+      opacity: button.disabled ? "0.5" : "1",
+      cursor: button.disabled ? "not-allowed" : "pointer",
+    });
   }
 
   function makeButton(doc, { iconKey, label, danger, onClick }) {
@@ -501,6 +597,8 @@
     button.type = "button";
     button.setAttribute("aria-label", label);
     button.title = label;
+    const bg = danger ? "#d93025" : "rgba(255,255,255,0.16)";
+    const hoverBg = danger ? "#e5544a" : "rgba(255,255,255,0.28)";
     css(button, {
       display: "grid",
       "place-items": "center",
@@ -510,21 +608,30 @@
       border: "none",
       cursor: "pointer",
       color: "#fff",
-      background: danger ? "#d93025" : "rgba(255,255,255,0.16)",
-      transition: "background 120ms ease",
+      background: bg,
+      transition: "background 120ms ease, opacity 120ms ease",
       padding: "0",
     });
+    button.dataset.bg = bg;
+    button.dataset.hoverBg = hoverBg;
     button.appendChild(makeIcon(doc, iconKey));
     button.addEventListener("click", (event) => {
       event.preventDefault();
+      if (button.disabled) return;
       onClick();
     });
     button.addEventListener("mouseenter", () => {
-      if (!button.dataset.active) {
-        css(button, { background: danger ? "#e5544a" : "rgba(255,255,255,0.28)" });
+      button.dataset.hovered = "1";
+      if (!button.disabled && button.dataset.hoverBg) {
+        css(button, { background: button.dataset.hoverBg });
       }
     });
-    button.addEventListener("mouseleave", () => refreshPipButtons());
+    button.addEventListener("mouseleave", () => {
+      button.dataset.hovered = "";
+      if (button.dataset.bg) {
+        css(button, { background: button.dataset.bg });
+      }
+    });
     return button;
   }
 
@@ -545,7 +652,7 @@
         button.disabled = true;
         button.setAttribute("aria-label", `${name} state unavailable`);
         button.title = `${name} state unavailable`;
-        css(button, { background: "rgba(255,255,255,0.28)" });
+        setButtonColors(button, "rgba(255,255,255,0.16)", "rgba(255,255,255,0.16)");
         button.replaceChildren(
           makeIcon(state.pipWindow.document, kind === "mic" ? "micOn" : "camOn")
         );
@@ -559,9 +666,11 @@
         isOff ? `${name} is off. Activate to turn it on.` : `${name} is on. Activate to turn it off.`
       );
       button.title = button.getAttribute("aria-label");
-      css(button, {
-        background: isOff ? "#d93025" : "rgba(255,255,255,0.16)",
-      });
+      setButtonColors(
+        button,
+        isOff ? "#d93025" : "rgba(255,255,255,0.16)",
+        isOff ? "#e5544a" : "rgba(255,255,255,0.28)"
+      );
       const iconKey =
         kind === "mic"
           ? isOff
@@ -587,6 +696,11 @@
     const galleryVisible = state.pipView === "gallery" && hasPeople;
     css(state.pipGallery, { display: galleryVisible ? "grid" : "none" });
     css(state.pipVideo, { display: galleryVisible ? "none" : "block" });
+    if (state.pipOverflow) {
+      css(state.pipOverflow, {
+        display: galleryVisible && state.pipOverflow.textContent ? "block" : "none",
+      });
+    }
     if (galleryVisible) {
       for (const tile of state.pipTiles.values()) {
         if (tile.media.tagName === "VIDEO" && tile.media.paused) {
@@ -601,11 +715,20 @@
       : "Waiting for a visible Meet video or participant…");
     const button = state.pipButtons?.gallery;
     if (button) {
-      const label = galleryVisible ? "Show meeting stage" : "Show participants";
+      button.disabled = !hasPeople;
+      const label = !hasPeople
+        ? "No participant tiles available"
+        : galleryVisible
+          ? "Show meeting stage"
+          : "Show participants";
       button.setAttribute("aria-label", label);
       button.title = label;
       button.setAttribute("aria-pressed", String(galleryVisible));
-      css(button, { background: galleryVisible ? "#1a73e8" : "rgba(255,255,255,0.16)" });
+      setButtonColors(
+        button,
+        galleryVisible ? "#1a73e8" : "rgba(255,255,255,0.16)",
+        galleryVisible ? "#3384ec" : "rgba(255,255,255,0.28)"
+      );
     }
   }
 
@@ -614,7 +737,8 @@
     frame.setAttribute("aria-label", entry.name);
     css(frame, {
       position: "relative", overflow: "hidden", "min-width": "0", "min-height": "0",
-      "border-radius": "8px", background: "#202124", display: "grid", "place-items": "center",
+      "border-radius": "8px", background: entry.screen ? "#000" : "#202124",
+      display: "grid", "place-items": "center",
     });
     let media;
     if (entry.track) {
@@ -623,14 +747,22 @@
       media.playsInline = true;
       media.muted = true;
       media.srcObject = new MediaStream([entry.track]);
-      css(media, { width: "100%", height: "100%", "object-fit": "cover" });
+      css(media, {
+        width: "100%",
+        height: "100%",
+        "object-fit": entry.screen ? "contain" : "cover",
+        transform: entry.self ? "scaleX(-1)" : "",
+      });
       frame.appendChild(media);
     } else {
       media = doc.createElement("div");
-      media.textContent = entry.name.slice(0, 1).toUpperCase();
+      const initial = Array.from((entry.name || "").trim())[0]?.toUpperCase() || "?";
+      media.textContent = initial;
       css(media, {
-        width: "72px", height: "72px", "border-radius": "50%", background: "#5f6368",
-        color: "white", display: "grid", "place-items": "center", "font-size": "34px",
+        width: "clamp(36px, 24vmin, 72px)", height: "clamp(36px, 24vmin, 72px)",
+        "border-radius": "50%", background: "#5f6368",
+        color: "white", display: "grid", "place-items": "center",
+        "font-size": "clamp(16px, 11vmin, 34px)",
         "font-weight": "500", overflow: "hidden", position: "relative",
       });
       if (entry.photo) {
@@ -654,7 +786,15 @@
       background: "linear-gradient(transparent, rgba(0,0,0,0.72))",
     });
     frame.appendChild(label);
-    return { frame, media, track: entry.track, photo: entry.photo, name: entry.name };
+    return {
+      frame,
+      media,
+      track: entry.track,
+      photo: entry.photo,
+      name: entry.name,
+      self: !!entry.self,
+      screen: !!entry.screen,
+    };
   }
 
   function updatePipGallery() {
@@ -677,8 +817,14 @@
       isScreen: isScreenTrack,
       shadowAttribute: SHADOW_ATTR,
     });
-    if (!found.length && document.visibilityState === "hidden" &&
-        state.pipTiles.size && ++state.pipGalleryMisses < 3) return;
+    if (!found.length && document.visibilityState === "hidden" && state.pipTiles.size) {
+      // A background tab can stop laying out tiles while MediaStreamTracks stay
+      // live. Keep live video tiles until their tracks actually end.
+      const hasLiveTile = [...state.pipTiles.values()].some(
+        (tile) => tile.track?.readyState === "live"
+      );
+      if (hasLiveTile || ++state.pipGalleryMisses < 3) return;
+    }
     if (found.length) state.pipGalleryMisses = 0;
     const selected = participantTiles.select(found, pickBestVideo());
     const next = new Map();
@@ -688,7 +834,8 @@
       let tile;
       try {
         tile = previous && previous.track === entry.track &&
-          previous.photo === entry.photo && previous.name === entry.name
+          previous.photo === entry.photo && previous.name === entry.name &&
+          previous.self === !!entry.self && previous.screen === !!entry.screen
           ? previous
           : makeGalleryTile(state.pipWindow.document, entry);
       } catch (error) {
@@ -723,13 +870,13 @@
       state.pipOverflow.textContent = found.length > selected.length
         ? `+${found.length - selected.length} more`
         : "";
-      css(state.pipOverflow, { display: found.length > selected.length ? "block" : "none" });
     }
     renderPipView();
   }
 
-  function buildPipUI(pipWindow, track) {
+  function buildPipUI(pipWindow, track, isSelf = false) {
     const doc = pipWindow.document;
+    doc.title = document.title || "Meet Popout";
     css(doc.documentElement, { height: "100%" });
     css(doc.body, {
       margin: "0",
@@ -751,11 +898,13 @@
       "object-fit": "contain",
       display: "block",
       background: "#000",
+      transform: isSelf ? "scaleX(-1)" : "",
     });
     if (track) video.srcObject = new MediaStream([track]);
     doc.body.appendChild(video);
     if (track) video.play().catch(() => {});
     state.pipVideo = video;
+    state.pipStageSelf = !!isSelf;
 
     const gallery = doc.createElement("div");
     gallery.setAttribute("aria-label", "Meeting participants");
@@ -810,24 +959,56 @@
     });
     doc.body.appendChild(bar);
 
+    let barHovered = false;
+    let barFocused = false;
+    const clearHideTimer = () => {
+      if (state.pipHideBarTimer !== null) {
+        pipWindow.clearTimeout?.(state.pipHideBarTimer);
+        state.pipHideBarTimer = null;
+      }
+    };
     const reveal = (shown) => css(bar, { opacity: shown ? "1" : "0" });
-    doc.body.addEventListener("mouseenter", () => reveal(true));
-    doc.body.addEventListener("mouseleave", () => reveal(false));
+    const scheduleHide = () => {
+      clearHideTimer();
+      state.pipHideBarTimer = pipWindow.setTimeout(() => {
+        state.pipHideBarTimer = null;
+        if (!barHovered && !barFocused) reveal(false);
+      }, 2500);
+    };
+    doc.body.addEventListener("mouseenter", () => {
+      barHovered = true;
+      clearHideTimer();
+      reveal(true);
+    });
+    doc.body.addEventListener("mouseleave", () => {
+      barHovered = false;
+      if (!barFocused) reveal(false);
+    });
     doc.body.addEventListener("pointerdown", () => {
       reveal(true);
-      pipWindow.setTimeout(() => reveal(false), 2500);
+      scheduleHide();
     });
-    bar.addEventListener("focusin", () => reveal(true));
+    bar.addEventListener("focusin", () => {
+      barFocused = true;
+      clearHideTimer();
+      reveal(true);
+    });
+    bar.addEventListener("focusout", (event) => {
+      if (event?.relatedTarget && bar.contains?.(event.relatedTarget)) return;
+      barFocused = false;
+      if (!barHovered) scheduleHide();
+    });
     // Touch and small windows never get a hover, so show it briefly on open.
     reveal(true);
-    pipWindow.setTimeout(() => reveal(false), 2500);
+    scheduleHide();
 
     const buttons = {
       gallery: makeButton(doc, {
         iconKey: "gallery",
         label: "Show meeting stage",
         onClick: () => {
-          state.pipView = state.pipView === "gallery" ? "stage" : "gallery";
+          const currentlyGallery = state.pipView === "gallery" && state.pipTiles.size > 0;
+          state.pipView = currentlyGallery ? "stage" : "gallery";
           renderPipView();
         },
       }),
@@ -915,6 +1096,7 @@
 
     const source = pickBestVideo();
     const track = source && liveVideoTrack(source);
+    const isSelf = source ? isLikelySelfView(source) : false;
 
     let pipWindow;
     state.pipOpening = true;
@@ -925,7 +1107,7 @@
       });
     } catch (e) {
       log("requestWindow rejected", e);
-      state.pipError = e?.message || "Firefox rejected the popout request";
+      setPipError(e?.message || "Firefox rejected the popout request", true);
       showLaunchMessage(
         e?.name === "NotAllowedError"
           ? "Firefox blocked the popout — click again in the meeting"
@@ -940,23 +1122,26 @@
       pipWindow.close();
       return false;
     }
+    clearTimeout(state.launchMessageTimer);
+    state.launchMessageTimer = null;
+    state.launchMessageActive = false;
     state.pipWindow = pipWindow;
     state.pipFallback = false;
-    state.pipError = null;
+    setPipError(null);
     state.pipExpectedClose = false;
     state.pipView = "gallery";
     const openedAt = Date.now();
     try {
-      buildPipUI(pipWindow, track);
+      buildPipUI(pipWindow, track, isSelf);
     } catch (e) {
       console.error("[meet-popout] could not build controls; showing video only", e);
       state.pipFallback = true;
-      state.pipError = e?.message || "Controls could not be built";
+      setPipError(e?.message || "Controls could not be built");
       try {
         buildFallbackPipUI(pipWindow, track);
       } catch (fallbackError) {
         console.error("[meet-popout] could not build fallback popout", fallbackError);
-        state.pipError = fallbackError?.message || "Popout document could not be built";
+        setPipError(fallbackError?.message || "Popout document could not be built");
         // Keep the browser window available for diagnostics. A rendering
         // failure in an extension content script is not a reason to dismiss
         // Firefox's already opened PiP window.
@@ -965,8 +1150,12 @@
 
     pipWindow.addEventListener("pagehide", () => {
       if (state.pipWindow !== pipWindow) return;
-      if (!state.pipExpectedClose && !state.pipError && Date.now() - openedAt < 3000) {
-        state.pipError = "Firefox closed the floating window immediately";
+      if (state.pipHideBarTimer !== null) {
+        pipWindow.clearTimeout?.(state.pipHideBarTimer);
+        state.pipHideBarTimer = null;
+      }
+      if (!state.pipExpectedClose && !state.pipError && Date.now() - openedAt < 1000) {
+        setPipError("Firefox closed the floating window immediately", true);
       }
       state.pipWindow = null;
       state.pipFallback = false;
@@ -977,12 +1166,17 @@
       state.pipTiles.clear();
       state.pipGalleryMisses = 0;
       state.pipVideo = null;
+      state.pipStageSelf = false;
       state.pipGallery = null;
       state.pipOverflow = null;
       state.pipStatus = null;
       state.pipButtons = null;
+      state.targetKind = "none";
       updateLaunchButton();
-      if (state.enabled && document.visibilityState === "visible") startPolling();
+      if (state.enabled) {
+        sync();
+        if (document.visibilityState === "visible") startPolling();
+      }
     });
 
     // The chrome-side popout would be a second floating window; stand it down.
@@ -990,6 +1184,13 @@
     destroyShadow();
     state.targetKind = "docpip";
     updateLaunchButton();
+    if (!state.pipFallback) {
+      // Populate gallery tiles and real mic/camera states right away instead of
+      // waiting up to POLL_MS when polling is already running.
+      watchControls();
+      updatePipGallery();
+      refreshPipButtons();
+    }
     startPolling();
     return true;
   }
@@ -1004,7 +1205,7 @@
   }
 
   /** Follow the active speaker without rebuilding the window. */
-  function updatePipVideo(track) {
+  function updatePipVideo(track, isSelf = false) {
     if (!docPipOpen()) return;
     if (!state.pipVideo) {
       if (state.pipFallback && track) {
@@ -1018,9 +1219,17 @@
     }
     const current = state.pipVideo.srcObject;
     if (!track) {
-      if (current) state.pipVideo.srcObject = null;
-      renderPipView();
+      if (current) {
+        state.pipVideo.srcObject = null;
+        state.pipStageSelf = false;
+        css(state.pipVideo, { transform: "" });
+        renderPipView();
+      }
       return;
+    }
+    if (state.pipStageSelf !== !!isSelf) {
+      state.pipStageSelf = !!isSelf;
+      css(state.pipVideo, { transform: state.pipStageSelf ? "scaleX(-1)" : "" });
     }
     if (current && current.getVideoTracks()[0] === track) return;
     try {
@@ -1034,25 +1243,48 @@
 
   /* --------------------------------------------------------- launch button */
 
+  function renderLaunchButtonLabel(button) {
+    try {
+      const icon = makeIcon(document, "popout");
+      icon.setAttribute("width", "16");
+      icon.setAttribute("height", "16");
+      icon.setAttribute("aria-hidden", "true");
+      const text = document.createElement("span");
+      text.textContent = "Pop out";
+      button.replaceChildren(icon, text);
+    } catch {
+      button.textContent = "Pop out";
+    }
+  }
+
   function setLaunchButtonAvailability(button) {
     // Source discovery can briefly be empty while Meet redraws ordinary
     // controls. Do not turn the entry point into a permanent-looking loading
     // button: the user click runs a fresh discovery pass in openDocPiP().
     button.disabled = false;
-    const label = "Pop out this meeting into a floating window";
-    const title = "Pop out this meeting";
-    if (button.getAttribute("aria-label") !== label) button.setAttribute("aria-label", label);
-    if (button.title !== title) button.title = title;
+    if (!state.launchMessageActive) {
+      const label = "Pop out this meeting into a floating window";
+      const title = "Pop out this meeting";
+      if (button.getAttribute("aria-label") !== label) button.setAttribute("aria-label", label);
+      if (button.title !== title) button.title = title;
+    }
     css(button, {
       opacity: "1",
       cursor: "pointer",
     });
   }
 
+  function removeLaunchButton() {
+    clearTimeout(state.launchMessageTimer);
+    state.launchMessageTimer = null;
+    state.launchMessageActive = false;
+    state.launchButton?.remove();
+    state.launchButton = null;
+  }
+
   function updateLaunchButton() {
     if (!DOCPIP_SUPPORTED || !state.showButton || !state.enabled || !findControl("leave")) {
-      state.launchButton?.remove();
-      state.launchButton = null;
+      removeLaunchButton();
       return;
     }
 
@@ -1060,8 +1292,7 @@
     // control is clicked. Keep the launcher in place through that brief gap;
     // a disabled button is much less confusing than a vanishing one.
     if (docPipOpen()) {
-      state.launchButton?.remove();
-      state.launchButton = null;
+      removeLaunchButton();
       return;
     }
     if (state.launchButton?.isConnected) {
@@ -1071,21 +1302,27 @@
 
     const button = document.createElement("button");
     button.type = "button";
-    button.textContent = "Pop out";
+    renderLaunchButtonLabel(button);
     button.setAttribute("aria-label", "Pop out this meeting into a floating window");
     css(button, {
       position: "fixed",
       right: "16px",
       bottom: "96px",
       "z-index": "2147483646",
-      padding: "8px 14px",
+      display: "inline-flex",
+      "align-items": "center",
+      gap: "6px",
+      padding: "9px 14px",
       "border-radius": "999px",
       border: "none",
       background: "#1a73e8",
       color: "#fff",
       font: "500 13px/1 system-ui, -apple-system, sans-serif",
       "box-shadow": "0 2px 10px rgba(0,0,0,0.35)",
+      transition: "background 120ms ease",
     });
+    button.addEventListener("mouseenter", () => css(button, { background: "#1765cc" }));
+    button.addEventListener("mouseleave", () => css(button, { background: "#1a73e8" }));
     // The click is the transient activation requestWindow() needs.
     button.addEventListener("click", (event) => {
       event.preventDefault();
@@ -1116,11 +1353,19 @@
    * when the shadow element loads metadata. Gain is zeroed, and the element is
    * muted anyway — Meet's own audio is untouched and keeps playing.
    */
+  function closeSilentAudio() {
+    try {
+      state.audio?.ctx?.close?.();
+    } catch {}
+    state.audio = null;
+  }
+
   function makeSilentAudio() {
     const Ctx = window.AudioContext || window.webkitAudioContext;
     if (!Ctx) return null;
+    let ctx = null;
     try {
-      const ctx = new Ctx();
+      ctx = new Ctx();
       const dest = ctx.createMediaStreamDestination();
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
@@ -1128,17 +1373,27 @@
       osc.connect(gain).connect(dest);
       osc.start();
       const track = dest.stream.getAudioTracks()[0];
-      if (!track) return null;
+      if (!track) {
+        ctx.close?.().catch(() => {});
+        return null;
+      }
       // Not required, but keeps the graph out of a suspended state.
       ctx.resume?.().catch(() => {});
       return { ctx, track };
     } catch (e) {
+      try {
+        ctx?.close?.();
+      } catch {}
       log("could not build silent audio track", e);
       return null;
     }
   }
 
   function createShadow(videoTrack) {
+    const audioHealthy =
+      state.audio?.track?.readyState === "live" &&
+      state.audio?.ctx?.state !== "closed";
+    if (!audioHealthy) closeSilentAudio();
     const audio = state.audio || makeSilentAudio();
     if (!audio) return null;
     state.audio = audio;
@@ -1156,8 +1411,16 @@
     video.setAttribute(SHADOW_ATTR, "");
     video.setAttribute("aria-hidden", "true");
     // Start in the real microphone state. Starting every new shadow muted was
-    // visible as a wrong PiP icon until the next polling pass.
-    video.muted = muteState.initialShadowMuted(micMuted());
+    // visible as a wrong PiP icon until the next polling pass. Setting .muted
+    // queues an async volumechange event, so mark it expected so it can never
+    // be mistaken for a PiP click.
+    const initialMuted = muteState.initialShadowMuted(micMuted());
+    state.expectedShadowMuted = initialMuted;
+    clearTimeout(state.expectedShadowMutedTimer);
+    state.expectedShadowMutedTimer = setTimeout(() => {
+      if (state.expectedShadowMuted === initialMuted) state.expectedShadowMuted = null;
+    }, 150);
+    video.muted = initialMuted;
     video.autoplay = true;
     video.playsInline = true;
     // Needed for focus() to take: -1 keeps it out of the tab order.
@@ -1255,11 +1518,15 @@
     if (!track) {
       if (docPipOpen()) {
         watchControls();
-        // Meet replaces tiles during layout changes. Retain the last live
-        // track briefly instead of flashing a black waiting screen.
+        // Meet replaces tiles during layout changes, and background tabs can
+        // stop laying out tiles while MediaStreamTracks stay live. Keep a live
+        // stage track in hidden tabs until it ends.
         const currentTrack = state.pipVideo?.srcObject?.getVideoTracks?.()[0];
-        if (++state.misses >= MAX_MISSES || currentTrack?.readyState !== "live") {
-          updatePipVideo(null);
+        if (currentTrack) {
+          const trackAlive = currentTrack.readyState === "live";
+          if (!trackAlive || (document.visibilityState === "visible" && ++state.misses >= MAX_MISSES)) {
+            updatePipVideo(null);
+          }
         }
         updatePipGallery();
         refreshPipButtons();
@@ -1288,7 +1555,7 @@
     // and has real controls, so a second window would just be in the way.
     if (docPipOpen()) {
       destroyShadow();
-      updatePipVideo(track);
+      updatePipVideo(track, isLikelySelfView(source));
       updatePipGallery();
       refreshPipButtons();
       state.targetKind = "docpip";
@@ -1300,6 +1567,14 @@
       createShadow(track);
     } else {
       setShadowTrack(track);
+      // If autoplay rejected the initial play() before user interaction, retry
+      // so the shadow recovers out of fallback mode once playback is permitted.
+      if (state.shadowVideo.paused) {
+        if (state.audio?.ctx?.state === "suspended") {
+          state.audio.ctx.resume?.().catch(() => {});
+        }
+        state.shadowVideo.play().then(mirrorMicToShadow).catch(() => {});
+      }
     }
 
     state.targetKind = shadowIsReady() ? "shadow" : "fallback";
@@ -1364,21 +1639,31 @@
   function releaseFocus() {
     if (!state.borrowed) return;
     const previous = state.lastFocused;
+    const patched = state.patchedVideo;
     state.lastFocused = null;
     state.borrowed = false;
 
-    if (state.patchedVideo) {
+    if (patched) {
       try {
-        state.patchedVideo.removeAttribute("tabindex");
+        patched.removeAttribute("tabindex");
       } catch {}
       state.patchedVideo = null;
     }
 
+    const active = document.activeElement;
+    const stillBorrowed =
+      !active ||
+      active === document.body ||
+      active === state.shadowVideo ||
+      active === patched ||
+      active.hasAttribute?.(SHADOW_ATTR);
+    if (!stillBorrowed) return;
+
     try {
       if (previous && previous.isConnected && previous !== document.body) {
         previous.focus({ preventScroll: true });
-      } else if (document.activeElement?.hasAttribute?.(SHADOW_ATTR)) {
-        document.activeElement.blur();
+      } else if (active?.hasAttribute?.(SHADOW_ATTR)) {
+        active.blur();
       }
     } catch {}
   }
@@ -1430,6 +1715,22 @@
     state.pollId = null;
   }
 
+  function disableExtension() {
+    state.armed = false;
+    setPipError(null);
+    closeDocPiP();
+    stopPolling();
+    state.controlsObserver?.disconnect();
+    state.controlsObserver = null;
+    clearTimeout(state.controlsRefreshId);
+    state.controlsRefreshId = null;
+    state.controlsRefreshUrgent = false;
+    releaseFocus();
+    destroyShadow();
+    closeSilentAudio();
+    removeLaunchButton();
+  }
+
   // Default group listener: runs before Firefox's own mozSystemGroup handler,
   // and well before the two async IPC hops that lead to the auto-toggle.
   document.addEventListener("visibilitychange", onVisibilityChange, true);
@@ -1442,17 +1743,19 @@
     state.controlsObserver = null;
     clearTimeout(state.controlsRefreshId);
     state.controlsRefreshId = null;
-    state.launchButton?.remove();
-    state.launchButton = null;
-    clearTimeout(state.launchMessageTimer);
+    state.controlsRefreshUrgent = false;
+    removeLaunchButton();
     // Firefox owns the Document PiP window's lifetime and closes it if this
     // page truly navigates away. Closing it ourselves here can race a transient
     // pagehide during Meet's own page transitions.
     destroyShadow();
-    try {
-      state.audio?.ctx.close();
-    } catch {}
-    state.audio = null;
+    closeSilentAudio();
+  });
+
+  window.addEventListener("pageshow", (event) => {
+    if (event?.persisted && state.enabled && document.visibilityState === "visible") {
+      startPolling();
+    }
   });
 
   browser.storage.local
@@ -1462,7 +1765,11 @@
       state.debug = settings.debug;
       state.showButton = settings.showButton;
       state.videoSource = settings.videoSource;
-      if (state.enabled && document.visibilityState === "visible") startPolling();
+      if (!state.enabled) {
+        disableExtension();
+      } else if (document.visibilityState === "visible") {
+        startPolling();
+      }
     })
     .catch(() => startPolling());
 
@@ -1471,18 +1778,9 @@
     if (changes.enabled) {
       state.enabled = changes.enabled.newValue;
       if (!state.enabled) {
-        state.armed = false;
-        closeDocPiP();
-        stopPolling();
-        state.controlsObserver?.disconnect();
-        state.controlsObserver = null;
-        clearTimeout(state.controlsRefreshId);
-        state.controlsRefreshId = null;
-        releaseFocus();
-        destroyShadow();
-        state.launchButton?.remove();
-        state.launchButton = null;
+        disableExtension();
       } else {
+        setPipError(null);
         startPolling();
       }
     }

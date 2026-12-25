@@ -50,6 +50,15 @@
         gap: 10px;
         padding: 9px 0;
       }
+      .row.disabled, .hint.disabled {
+        opacity: 0.55;
+      }
+      .row label, .row input[type="checkbox"] {
+        cursor: pointer;
+      }
+      .row.disabled label, .row.disabled input[type="checkbox"] {
+        cursor: default;
+      }
       .status {
         border: 1px solid var(--line);
         border-radius: 8px;
@@ -92,12 +101,17 @@
         gap: 7px;
       }
       .source-option {
+        position: relative;
         display: block;
         cursor: pointer;
       }
       .source-option input {
         position: absolute;
         opacity: 0;
+        width: 0;
+        height: 0;
+        margin: 0;
+        pointer-events: none;
       }
       .source-option span {
         display: block;
@@ -106,6 +120,7 @@
         border: 1px solid var(--line);
         border-radius: 8px;
         background: var(--card);
+        transition: border-color 120ms ease, background 120ms ease, opacity 120ms ease;
       }
       .source-option:hover span { background: var(--card-hover); }
       .source-option input:checked + span {
@@ -116,6 +131,13 @@
       .source-option input:focus-visible + span {
         outline: 2px solid var(--accent);
         outline-offset: 2px;
+      }
+      .source-option input:disabled + span {
+        opacity: 0.55;
+        cursor: default;
+      }
+      .source-option:hover input:disabled + span {
+        background: var(--card);
       }
       .source-option strong, .source-option small { display: block; }
       .source-option strong { font-size: 12px; }
@@ -189,20 +211,20 @@
       <input type="checkbox" id="enabled" />
     </div>
 
-    <div class="row">
+    <div class="row" data-requires-enabled>
       <label for="appSwitch">Keep floating when leaving Firefox</label>
       <input type="checkbox" id="appSwitch" />
     </div>
-    <div class="hint sub">
+    <div class="hint sub" data-requires-enabled>
       Optional. Firefox needs a temporary background tab to do this; it closes
       when you return.
     </div>
 
-    <div class="row">
+    <div class="row" data-requires-enabled>
       <label for="showButton">Show the “Pop out” button in Meet</label>
       <input type="checkbox" id="showButton" />
     </div>
-    <div class="hint sub">
+    <div class="hint sub" data-requires-enabled>
       On by default. One click opens a controls window with participant videos,
       profile photos or initials, and a stage view.
     </div>
