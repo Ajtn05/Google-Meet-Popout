@@ -138,16 +138,11 @@
   }
 
   function isVideoHidden(video) {
-    if (video.hidden || video.getAttribute?.("aria-hidden") === "true") return true;
+    if (video.hidden) return true;
     if (typeof getComputedStyle === "function") {
       try {
         const style = getComputedStyle(video);
-        if (
-          style &&
-          (style.display === "none" ||
-            style.visibility === "hidden" ||
-            parseFloat(style.opacity) === 0)
-        ) {
+        if (style && (style.display === "none" || style.visibility === "hidden")) {
           return true;
         }
       } catch {}
@@ -263,8 +258,7 @@
 
   function isControlHidden(el) {
     if (!el) return true;
-    if (el.hidden || el.getAttribute?.("aria-hidden") === "true") return true;
-    if (el.closest?.("[hidden], [aria-hidden='true']")) return true;
+    if (el.hidden) return true;
     if (typeof getComputedStyle === "function") {
       try {
         if (getComputedStyle(el)?.display === "none") return true;

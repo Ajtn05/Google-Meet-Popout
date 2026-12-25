@@ -12,12 +12,7 @@
     if (typeof view.getComputedStyle === "function") {
       try {
         const style = view.getComputedStyle(element);
-        if (
-          style &&
-          (style.display === "none" ||
-            style.visibility === "hidden" ||
-            parseFloat(style.opacity) === 0)
-        ) {
+        if (style && (style.display === "none" || style.visibility === "hidden")) {
           return false;
         }
       } catch {}
@@ -56,10 +51,11 @@
     // is usually a span near the bottom of that participant tile.
     const tileBottom = root.getBoundingClientRect().bottom;
     return [...root.querySelectorAll("span")].find((span) => {
-      if (span.getAttribute?.("aria-hidden") === "true") return false;
-      if (span.closest?.("[aria-hidden='true']")) return false;
       const value = span.textContent?.trim();
       if (!value || value.length < 2 || value.length > 60 || !visible(span, 1)) return false;
+      if (span.getAttribute?.("aria-hidden") === "true" && /^[a-z0-9_]+$/.test(value)) {
+        return false;
+      }
       if (span.closest?.("button, [role='button']")) return false;
       return Math.abs(tileBottom - span.getBoundingClientRect().bottom) < 50;
     }) || null;

@@ -359,3 +359,96 @@ test("releaseFocus does not steal focus from a newly focused element", async () 
   assert.equal(newFocused, 0);
   assert.equal(document.activeElement, chatInput);
 });
+
+test("aria-hidden on Meet videos and modal-backgrounded controls does not hide video source or Pop out button", async () => {
+  let onMessage;
+  const appended = [];
+  const videoTrack = { id: "v1", enabled: true, readyState: "live", label: "Camera" };
+  const meetVideo = {
+    paused: false,
+    ended: false,
+    readyState: 4,
+    srcObject: { getVideoTracks: () => [videoTrack] },
+    hasAttribute: () => false,
+    getAttribute: (k) => (k === "aria-hidden" ? "true" : null),
+    getBoundingClientRect: () => ({ width: 320, height: 240, top: 0, left: 0, right: 320, bottom: 240 }),
+  };
+  const leaveBtn = {
+    matches: () => true,
+    getAttribute: (k) => (k === "aria-label" ? "Leave call" : null),
+    hasAttribute: () => false,
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    closest: (sel) => (sel.includes("aria-hidden") ? {} : null),
+  };
+
+  function makeEl(tag) {
+    const attrs = new Map();
+    return {
+      tagName: tag.toUpperCase(),
+      isConnected: false,
+      style: { setProperty() {} },
+      setAttribute(k, v) { attrs.set(k, v); },
+      getAttribute(k) { return attrs.get(k) || null; },
+      hasAttribute(k) { return attrs.has(k); },
+      addEventListener() {},
+      appendChild() {},
+      replaceChildren() {},
+      remove() { this.isConnected = false; },
+    };
+  }
+
+  const document = {
+    visibilityState: "visible",
+    body: {
+      appendChild(el) {
+        el.isConnected = true;
+        appended.push(el);
+        return el;
+      },
+    },
+    createElement: (tag) => makeEl(tag),
+    createElementNS: (_ns, tag) => makeEl(tag),
+    querySelectorAll: (sel) => {
+      if (sel === "video") return [meetVideo];
+      if (sel.includes("button[aria-label]")) return [leaveBtn];
+      return [];
+    },
+    addEventListener() {},
+  };
+  const window = {
+    documentPictureInPicture: { requestWindow: async () => ({}) },
+    addEventListener() {},
+  };
+  window.top = window;
+  const browser = {
+    storage: {
+      local: { get: async (defaults) => defaults },
+      onChanged: { addListener() {} },
+    },
+    runtime: { onMessage: { addListener(cb) { onMessage = cb; } } },
+  };
+  const context = vm.createContext({
+    browser,
+    document,
+    window,
+    innerWidth: 1000,
+    innerHeight: 700,
+    globalThis: { MeetPopoutMuteState: {} },
+    setInterval: () => 1,
+    clearInterval() {},
+    setTimeout: () => 1,
+    clearTimeout() {},
+  });
+  vm.runInContext(
+    fs.readFileSync(path.join(__dirname, "..", "src", "content.js"), "utf8"),
+    context,
+    { filename: "content.js" }
+  );
+  await Promise.resolve();
+
+  const status = await onMessage({ type: "meet-popout:status" });
+  assert.equal(status.hasSource, true);
+  assert.equal(status.controls.leave, true);
+  assert.equal(appended.some((el) => el.tagName === "BUTTON"), true);
+});
