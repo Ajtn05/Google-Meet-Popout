@@ -267,3 +267,119 @@ test("Doc PiP immediately populates gallery, button states, hover colors, and ba
   pipDocument.body.dispatch("mouseleave");
   assert.equal(bar.styles.get("opacity"), "0");
 });
+
+test("Doc PiP camera toggle updates button state via pipWindow timers while Meet tab is hidden", async () => {
+  const pageListeners = {};
+  let onMessage;
+  let pipReady = false;
+  let cameraMuted = false;
+  let pipIntervalCount = 0;
+  const pipTimeouts = [];
+  let nextTimerId = 1;
+
+  const pipDocument = {
+    title: "",
+    documentElement: element("html"),
+    body: element("body"),
+    createElement: (tag) => {
+      const el = element(tag);
+      if (tag === "video") {
+        el.paused = false;
+        el.play = () => Promise.resolve();
+      }
+      return el;
+    },
+    createElementNS: (_ns, tag) => element(tag),
+  };
+  const pipWindow = {
+    document: pipDocument,
+    closed: false,
+    setTimeout(cb, delay) {
+      const id = nextTimerId++;
+      pipTimeouts.push({ id, cb, delay });
+      return id;
+    },
+    clearTimeout(id) {
+      const idx = pipTimeouts.findIndex((t) => t.id === id);
+      if (idx >= 0) pipTimeouts.splice(idx, 1);
+    },
+    setInterval() {
+      pipIntervalCount += 1;
+      return pipIntervalCount;
+    },
+    clearInterval() {},
+    addEventListener(name) { if (name === "pagehide") pipReady = true; },
+    close() { this.closed = true; },
+  };
+
+  const camBtn = {
+    matches: () => true,
+    getAttribute: (k) => k === "aria-label" ? "Turn off camera" : k === "data-is-muted" ? String(cameraMuted) : null,
+    hasAttribute: (k) => k === "data-is-muted",
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    closest: () => null,
+    click() {
+      // Simulate Meet toggling camera asynchronously (> 150ms, e.g. getUserMedia).
+    },
+  };
+
+  const window = {
+    documentPictureInPicture: { requestWindow: async () => pipWindow },
+    addEventListener() {},
+  };
+  window.top = window;
+  const document = {
+    title: "Meet",
+    visibilityState: "hidden",
+    querySelectorAll: (selector) => (selector === "[data-is-muted]" ? [camBtn] : []),
+    addEventListener(name, callback) { pageListeners[name] = callback; },
+  };
+  const browser = {
+    storage: {
+      local: { get: async (defaults) => defaults },
+      onChanged: { addListener() {} },
+    },
+    runtime: { onMessage: { addListener(callback) { onMessage = callback; } } },
+  };
+  const context = vm.createContext({
+    browser, document, window,
+    globalThis: {
+      MeetPopoutMuteState: {},
+      MeetPopoutParticipantTiles: { collect: () => [], select: () => [] },
+    },
+    console: { warn() {}, error() {}, log() {} },
+    setInterval: () => 1,
+    clearInterval() {},
+    setTimeout: () => 1,
+    clearTimeout() {},
+  });
+  vm.runInContext(
+    fs.readFileSync(path.join(__dirname, "..", "src", "content.js"), "utf8"),
+    context,
+    { filename: "content.js" }
+  );
+  await Promise.resolve();
+  await onMessage({ type: "meet-popout:open-docpip" });
+  pageListeners.click();
+  for (let attempt = 0; !pipReady && attempt < 10; attempt += 1) await Promise.resolve();
+
+  // Polling moved onto the visible pipWindow so background throttling cannot stall it.
+  assert.equal(pipIntervalCount, 1);
+
+  const bar = pipDocument.body.children[4];
+  const camPipBtn = bar.children[2];
+  assert.equal(camPipBtn.styles.get("background"), "rgba(255,255,255,0.16)");
+
+  pipTimeouts.length = 0;
+  camPipBtn.dispatch("click");
+  // Simulate Meet finishing camera state change after the first 150ms check (at ~500ms).
+  const firstCheck = pipTimeouts.find((t) => t.delay === 150);
+  const secondCheck = pipTimeouts.find((t) => t.delay === 500);
+  assert.ok(firstCheck && secondCheck);
+  firstCheck.cb();
+  assert.equal(camPipBtn.styles.get("background"), "rgba(255,255,255,0.16)");
+  cameraMuted = true;
+  secondCheck.cb();
+  assert.equal(camPipBtn.styles.get("background"), "#d93025");
+});

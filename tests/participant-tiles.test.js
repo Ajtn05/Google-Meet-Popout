@@ -185,3 +185,38 @@ test("gallery skips hidden or paused videos and ignores aria-hidden icon spans",
   assert.equal(found[0].photo, photo.src);
   assert.equal(found[0].name, "Sam");
 });
+
+test("gallery deduplicates repeated self-name text and duplicate self tiles", () => {
+  const doc = { defaultView: { innerWidth: 1000, innerHeight: 700 } };
+  const selfTrack = { id: "self-cam", readyState: "live" };
+  const selfVideo = node(doc, { width: 200, height: 140 });
+  selfVideo.track = selfTrack;
+
+  const mainSelf = node(doc, { id: "self-grid", width: 400, height: 260, video: selfVideo });
+  mainSelf.querySelector = () => ({
+    textContent: "Aldrin NellasAldrin Nellas",
+    hasAttribute: (k) => k === "data-self-name",
+    getAttribute: (k) => (k === "data-self-name" ? "You" : null),
+  });
+
+  const cornerSelf = node(doc, { id: "self-corner", width: 160, height: 100 });
+  cornerSelf.querySelector = () => ({
+    textContent: "Aldrin Nellas Aldrin Nellas",
+    hasAttribute: (k) => k === "data-self-name",
+    getAttribute: (k) => (k === "data-self-name" ? "You" : null),
+  });
+
+  const lulu = node(doc, { id: "other", name: "Lulu" });
+
+  doc.querySelectorAll = (selector) => (selector === "video" ? [selfVideo] : [mainSelf, cornerSelf, lulu]);
+
+  const found = tiles.collect(doc, {
+    liveTrack: (el) => el.track || null,
+    isSelf: (el) => el === selfVideo,
+    isScreen: () => false,
+    shadowAttribute: "data-meet-popout-shadow",
+  });
+  assert.equal(found.length, 2);
+  assert.equal(found.find((item) => item.self).name, "Aldrin Nellas");
+  assert.equal(found.find((item) => item.id === "other").name, "Lulu");
+});

@@ -50,12 +50,15 @@
     audio: null, // { ctx, track }
     videoTrack: null,
     pollId: null,
+    pollHost: null,
     lastFocused: null,
     borrowed: false,
     misses: 0,
     controlsObserver: null,
     controlsRefreshId: null,
+    controlsRefreshHost: null,
     controlsRefreshUrgent: false,
+    controlsRefreshQueued: false,
     // A programmatic mirror of Meet's state also emits volumechange. Remember
     // it briefly so that we never interpret our own update as a PiP click.
     expectedShadowMuted: null,
@@ -71,6 +74,7 @@
     pipErrorTimer: null,
     pipExpectedClose: false,
     pipHideBarTimer: null,
+    pipActionTimers: [],
     pipVideo: null,
     pipStageSelf: false,
     pipGallery: null,
@@ -451,9 +455,23 @@
    * video PiP window is open. A document observer keeps mute state linked in
    * both of those cases.
    */
+  function clearControlsRefreshTimer() {
+    if (state.controlsRefreshId !== null) {
+      const clear = state.controlsRefreshHost?.clearTimeout || clearTimeout;
+      try {
+        clear(state.controlsRefreshId);
+      } catch {}
+      state.controlsRefreshId = null;
+      state.controlsRefreshHost = null;
+    }
+    state.controlsRefreshUrgent = false;
+  }
+
   function refreshControls() {
     state.controlsRefreshId = null;
+    state.controlsRefreshHost = null;
     state.controlsRefreshUrgent = false;
+    state.controlsRefreshQueued = false;
     mirrorMicToShadow();
     refreshPipButtons();
     // If Meet replaced part of its page shell, put the launcher back straight
@@ -467,12 +485,26 @@
     if (!root) return;
     state.controlsObserver = new MutationObserver((records) => {
       const urgent = Array.isArray(records) && records.some((record) => record.type === "attributes");
-      if (state.controlsRefreshId !== null) {
-        if (!urgent || state.controlsRefreshUrgent) return;
-        clearTimeout(state.controlsRefreshId);
+      if (urgent) {
+        // Use a microtask for attribute changes (data-is-muted, aria-label):
+        // Firefox heavily throttles window.setTimeout in background/unfocused
+        // tabs, whereas microtasks run immediately.
+        if (state.controlsRefreshQueued) return;
+        clearControlsRefreshTimer();
+        state.controlsRefreshQueued = true;
+        state.controlsRefreshUrgent = true;
+        Promise.resolve().then(() => {
+          if (!state.controlsRefreshQueued) return;
+          refreshControls();
+        });
+        return;
       }
-      state.controlsRefreshUrgent = urgent;
-      state.controlsRefreshId = setTimeout(refreshControls, urgent ? 0 : 150);
+      if (state.controlsRefreshQueued || state.controlsRefreshId !== null) return;
+      const host = docPipOpen() && typeof state.pipWindow.setTimeout === "function"
+        ? state.pipWindow
+        : null;
+      state.controlsRefreshHost = host;
+      state.controlsRefreshId = (host ? host.setTimeout : setTimeout)(refreshControls, 150);
     });
     state.controlsObserver.observe(root, {
       subtree: true,
@@ -814,10 +846,10 @@
     if (!found.length && document.visibilityState === "hidden" && state.pipTiles.size) {
       // A background tab can stop laying out tiles while MediaStreamTracks stay
       // live. Keep live video tiles until their tracks actually end.
-      const hasLiveTile = [...state.pipTiles.values()].some(
-        (tile) => tile.track?.readyState === "live"
-      );
-      if (hasLiveTile || ++state.pipGalleryMisses < 3) return;
+      const tiles = [...state.pipTiles.values()];
+      const hasLiveTile = tiles.some((tile) => tile.track?.readyState === "live");
+      const hadEndedTrack = tiles.some((tile) => tile.track && tile.track.readyState !== "live");
+      if (hasLiveTile || (!hadEndedTrack && ++state.pipGalleryMisses < 3)) return;
     }
     if (found.length) state.pipGalleryMisses = 0;
     const selected = participantTiles.select(found, pickBestVideo());
@@ -996,6 +1028,31 @@
     reveal(true);
     scheduleHide();
 
+    const clearPipActionTimers = () => {
+      for (const id of state.pipActionTimers) {
+        try {
+          pipWindow.clearTimeout?.(id);
+        } catch {}
+      }
+      state.pipActionTimers = [];
+    };
+
+    const scheduleControlSync = (delays) => {
+      // Camera toggling (getUserMedia warm-up) can take longer than 150ms, and
+      // timers in the backgrounded Meet tab are throttled by Firefox. Schedule
+      // follow-up checks on the visible pipWindow so state updates promptly
+      // without needing to refocus the main browser window.
+      clearPipActionTimers();
+      for (const delay of delays) {
+        const id = pipWindow.setTimeout(() => {
+          if (!docPipOpen()) return;
+          refreshPipButtons();
+          sync();
+        }, delay);
+        state.pipActionTimers.push(id);
+      }
+    };
+
     const buttons = {
       gallery: makeButton(doc, {
         iconKey: "gallery",
@@ -1011,7 +1068,7 @@
         label: "Toggle microphone",
         onClick: () => {
           activateControl("mic");
-          pipWindow.setTimeout(refreshPipButtons, 150);
+          scheduleControlSync([150, 500]);
         },
       }),
       camera: makeButton(doc, {
@@ -1019,7 +1076,7 @@
         label: "Toggle camera",
         onClick: () => {
           activateControl("camera");
-          pipWindow.setTimeout(refreshPipButtons, 150);
+          scheduleControlSync([150, 500, 1200]);
         },
       }),
       leave: makeButton(doc, {
@@ -1148,9 +1205,16 @@
         pipWindow.clearTimeout?.(state.pipHideBarTimer);
         state.pipHideBarTimer = null;
       }
+      for (const id of state.pipActionTimers) {
+        try {
+          pipWindow.clearTimeout?.(id);
+        } catch {}
+      }
+      state.pipActionTimers = [];
       if (!state.pipExpectedClose && !state.pipError && Date.now() - openedAt < 1000) {
         setPipError("Firefox closed the floating window immediately", true);
       }
+      if (state.pollHost === pipWindow) stopPolling();
       state.pipWindow = null;
       state.pipFallback = false;
       state.pipExpectedClose = false;
@@ -1185,6 +1249,9 @@
       updatePipGallery();
       refreshPipButtons();
     }
+    // Move polling onto the visible pipWindow so Firefox does not throttle
+    // sync() while the Meet tab is backgrounded or unfocused.
+    if (typeof pipWindow.setInterval === "function") stopPolling();
     startPolling();
     return true;
   }
@@ -1700,13 +1767,21 @@
   function startPolling() {
     if (state.pollId !== null) return;
     sync();
-    state.pollId = setInterval(sync, POLL_MS);
+    const host = docPipOpen() && typeof state.pipWindow.setInterval === "function"
+      ? state.pipWindow
+      : null;
+    state.pollHost = host;
+    state.pollId = (host ? host.setInterval : setInterval)(sync, POLL_MS);
   }
 
   function stopPolling() {
     if (state.pollId === null) return;
-    clearInterval(state.pollId);
+    const clear = state.pollHost?.clearInterval || clearInterval;
+    try {
+      clear(state.pollId);
+    } catch {}
     state.pollId = null;
+    state.pollHost = null;
   }
 
   function disableExtension() {
@@ -1716,9 +1791,8 @@
     stopPolling();
     state.controlsObserver?.disconnect();
     state.controlsObserver = null;
-    clearTimeout(state.controlsRefreshId);
-    state.controlsRefreshId = null;
-    state.controlsRefreshUrgent = false;
+    clearControlsRefreshTimer();
+    state.controlsRefreshQueued = false;
     releaseFocus();
     destroyShadow();
     closeSilentAudio();
@@ -1735,9 +1809,8 @@
     stopPolling();
     state.controlsObserver?.disconnect();
     state.controlsObserver = null;
-    clearTimeout(state.controlsRefreshId);
-    state.controlsRefreshId = null;
-    state.controlsRefreshUrgent = false;
+    clearControlsRefreshTimer();
+    state.controlsRefreshQueued = false;
     removeLaunchButton();
     // Firefox owns the Document PiP window's lifetime and closes it if this
     // page truly navigates away. Closing it ourselves here can race a transient

@@ -61,6 +61,20 @@
     }) || null;
   }
 
+  function dedupeText(raw) {
+    let text = (raw || "").trim().replace(/\s+/g, " ");
+    // Meet often renders the participant name twice inside [data-self-name]
+    // (visible label + tooltip/measurement span), producing "NameName" or
+    // "Name Name" in textContent. Case-sensitive matching avoids altering
+    // real names like "Lulu" or "Jojo".
+    while (text.length >= 4) {
+      const match = text.match(/^(.{2,}?)\s*\1$/);
+      if (!match) break;
+      text = match[1].trim();
+    }
+    return text;
+  }
+
   function nameIn(root, photo, nameNode) {
     const candidates = [
       nameNode?.textContent,
@@ -69,8 +83,8 @@
       nameNode?.getAttribute?.("data-participant-name"),
       nameNode?.getAttribute?.("data-self-name"),
     ];
-    const raw = candidates.map((value) => (value || "").trim()).find(Boolean) || "";
-    return raw.replace(/\s+/g, " ").slice(0, 80) || "Participant";
+    const raw = candidates.map((value) => dedupeText(value)).find(Boolean) || "";
+    return raw.slice(0, 80) || "Participant";
   }
 
   function collect(doc, { liveTrack, isSelf, isScreen, shadowAttribute }) {
@@ -158,6 +172,23 @@
     }
     for (const [id, tile] of byId) {
       if (tile.track && bestByTrack.get(tile.track)?.id !== id) byId.delete(id);
+    }
+
+    // Meet can render your self-view in more than one container (e.g. grid
+    // tile + floating corner self-view). Keep only the best non-screen self tile.
+    let bestSelf = null;
+    for (const [id, tile] of byId) {
+      if (!tile.self || tile.screen) continue;
+      const better =
+        !bestSelf ||
+        Number(!!tile.track) > Number(!!bestSelf.tile.track) ||
+        (Boolean(tile.track) === Boolean(bestSelf.tile.track) && tile.area > bestSelf.tile.area);
+      if (better) bestSelf = { id, tile };
+    }
+    if (bestSelf) {
+      for (const [id, tile] of byId) {
+        if (tile.self && !tile.screen && id !== bestSelf.id) byId.delete(id);
+      }
     }
     return [...byId.values()];
   }
